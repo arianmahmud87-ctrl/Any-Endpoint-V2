@@ -5,7 +5,7 @@ import { prisma } from "../db/client.js";
 import type { ProviderKey } from "./auth.js";
 import { PROVIDERS, fallbackModelsFor, routeProvider, stripProviderPrefix, type ProviderId } from "../providers/registry.js";
 import { freshAccessToken } from "../providers/refresh.js";
-import { callGeminiBackend } from "./gemini-oauth-backend.js";
+import { callGeminiBackend, getCatalogModels, resolveRuntimeModel } from "./gemini-oauth-backend.js";
 
 /**
  * Upstream routing.
@@ -394,6 +394,19 @@ async function geminiOAuthForward(
   resolved: { key: string; candidate: ProviderKey }[],
   touch: (key: ProviderKey) => void,
 ): Promise<UpstreamUsage | undefined> {
+  // Fail fast with a clear message when the account's catalog lacks the model
+  // (Google disables models per plan; the relay masks that as a 429).
+  const catalog = await getCatalogModels(resolved[0].key, resolved[0].candidate.projectId ?? "");
+  if (catalog) {
+    const effortRaw = (body.reasoning_effort ?? (body.reasoning as { effort?: unknown } | undefined)?.effort) as string | undefined;
+    const wireModel = resolveRuntimeModel(typeof body.model === "string" ? body.model : "", effortRaw);
+    if (!catalog.has(wireModel)) {
+      const available = [...catalog].filter((id) => !id.startsWith("chat_") && !id.startsWith("tab_")).sort();
+      reply.status(404).send({ error: { message: `Model "${body.model}" is not available on this account (disabled by Google or wrong id). Available: ${available.join(", ")}`, type: "invalid_request_error", code: "model_not_available" } });
+      return undefined;
+    }
+  }
+
   if (body.stream === true) {
     return streamGeminiOAuth(request, reply, body, resolved[0].key, resolved[0].candidate.projectId ?? "");
   }

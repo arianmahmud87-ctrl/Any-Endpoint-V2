@@ -252,6 +252,26 @@ async function errorBodyOf(response: Response): Promise<unknown> {
   return toOpenAiError(status >= 400 ? status : 502, data?.error?.message ?? `Gemini Code Assist error: HTTP ${response.status}`, data?.error?.status);
 }
 
+/** Cached account model catalog (fetchAvailableModels), 5-minute TTL. */
+let catalogCache: { models: Set<string>; fetchedAt: number } | null = null;
+
+/** Available model ids for the account, or null when the catalog can't be fetched. */
+export async function getCatalogModels(token: string, projectId: string): Promise<Set<string> | null> {
+  if (catalogCache && Date.now() - catalogCache.fetchedAt < 300_000) return catalogCache.models;
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "User-Agent": ANTIGRAVITY_USER_AGENT };
+  for (const base of ENDPOINTS) {
+    try {
+      const res = await fetch(`${base}/v1internal:fetchAvailableModels`, { method: "POST", headers, body: JSON.stringify({ project: projectId }), signal: AbortSignal.timeout(10_000) });
+      if (!res.ok) continue;
+      const data = await res.json() as { models?: Record<string, unknown> };
+      const ids = new Set(Object.keys(data.models ?? {}).filter((id) => !id.endsWith("-disabled") && !id.endsWith("-tiered")));
+      catalogCache = { models: ids, fetchedAt: Date.now() };
+      return ids;
+    } catch { /* try the next relay */ }
+  }
+  return null;
+}
+
 /**
  * Run one chat/completions request against the Code Assist backend, trying
  * the relay list in order on connection-level failures.
