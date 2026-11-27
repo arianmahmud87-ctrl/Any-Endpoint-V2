@@ -445,11 +445,21 @@ async function streamGeminiOAuth(request: FastifyRequest, reply: FastifyReply, b
     writeChunk(reply, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] });
   };
 
-  const result = await callGeminiBackend(token, projectId, body, (delta) => {
+  // Retry on 429 before any SSE bytes are written (streaming path had no backoff).
+  let result = await callGeminiBackend(token, projectId, body, (delta) => {
     startSse();
     sentDelta = true;
     writeChunk(reply, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { content: delta }, finish_reason: null }] });
   });
+  for (let attempt = 0; result.status === 429 && !sseStarted && attempt < 3; attempt++) {
+    request.log.warn({ attempt: attempt + 1 }, "Gemini relay rate-limited (429), backing off");
+    await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+    result = await callGeminiBackend(token, projectId, body, (delta) => {
+      startSse();
+      sentDelta = true;
+      writeChunk(reply, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { content: delta }, finish_reason: null }] });
+    });
+  }
 
   if (result.status !== 200 || !result.completion) {
     if (sseStarted) {
