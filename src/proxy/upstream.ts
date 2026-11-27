@@ -58,7 +58,9 @@ export interface UpstreamUsage { prompt_tokens: number; completion_tokens: numbe
 
 export async function forwardToUpstream(request: FastifyRequest, reply: FastifyReply, options: ForwardOptions): Promise<UpstreamUsage | undefined> {
   const requestPath = request.url.split("?")[0];
-  const normalizedPath = requestPath.startsWith("/v1") ? requestPath.slice(3) : requestPath;
+  let normalizedPath = requestPath.startsWith("/v1") ? requestPath.slice(3) : requestPath;
+  // Tolerate clients whose base URL already ends in /chat/completions.
+  if (normalizedPath.endsWith("/chat/completions/chat/completions")) normalizedPath = "/chat/completions";
   if (!isSupportedPath(normalizedPath)) {
     reply.status(403).send({ error: { message: `Endpoint not supported. Supported: ${SUPPORTED_PATHS.join(", ")}`, type: "unsupported_endpoint" } });
     return undefined;
@@ -395,8 +397,15 @@ async function geminiOAuthForward(
     return streamGeminiOAuth(request, reply, body, resolved[0].key, resolved[0].candidate.projectId ?? "");
   }
 
+  // Rate-limited (429) bursts from clients: back off and retry before giving up.
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   for (let i = 0; i < resolved.length; i++) {
-    const result = await callGeminiBackend(resolved[i].key, resolved[i].candidate.projectId ?? "", body);
+    let result = await callGeminiBackend(resolved[i].key, resolved[i].candidate.projectId ?? "", body);
+    for (let attempt = 0; result.status === 429 && attempt < 3; attempt++) {
+      request.log.warn({ attempt: attempt + 1 }, "Gemini relay rate-limited (429), backing off");
+      await sleep(1000 * (attempt + 1));
+      result = await callGeminiBackend(resolved[i].key, resolved[i].candidate.projectId ?? "", body);
+    }
     if (result.status === 200 && result.completion) {
       touch(resolved[i].candidate);
       reply.status(200).send(buildChatCompletion(result.completion, body.model as string));
