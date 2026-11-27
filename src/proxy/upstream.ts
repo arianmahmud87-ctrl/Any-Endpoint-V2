@@ -411,13 +411,14 @@ async function geminiOAuthForward(
     return streamGeminiOAuth(request, reply, body, resolved[0].key, resolved[0].candidate.projectId ?? "");
   }
 
-  // Rate-limited (429) bursts from clients: back off and retry before giving up.
+  // Rate-limited (429) bursts from clients: exponential backoff before giving up.
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const BACKOFF_MS = [2000, 5000, 10000, 20000];
   for (let i = 0; i < resolved.length; i++) {
     let result = await callGeminiBackend(resolved[i].key, resolved[i].candidate.projectId ?? "", body);
-    for (let attempt = 0; result.status === 429 && attempt < 3; attempt++) {
-      request.log.warn({ attempt: attempt + 1 }, "Gemini relay rate-limited (429), backing off");
-      await sleep(1000 * (attempt + 1));
+    for (let attempt = 0; result.status === 429 && attempt < BACKOFF_MS.length; attempt++) {
+      request.log.warn({ attempt: attempt + 1, waitMs: BACKOFF_MS[attempt] }, "Gemini relay rate-limited (429), backing off");
+      await sleep(BACKOFF_MS[attempt]);
       result = await callGeminiBackend(resolved[i].key, resolved[i].candidate.projectId ?? "", body);
     }
     if (result.status === 200 && result.completion) {
@@ -464,9 +465,10 @@ async function streamGeminiOAuth(request: FastifyRequest, reply: FastifyReply, b
     sentDelta = true;
     writeChunk(reply, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { content: delta }, finish_reason: null }] });
   });
-  for (let attempt = 0; result.status === 429 && !sseStarted && attempt < 3; attempt++) {
-    request.log.warn({ attempt: attempt + 1 }, "Gemini relay rate-limited (429), backing off");
-    await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+  const STREAM_BACKOFF_MS = [2000, 5000, 10000, 20000];
+  for (let attempt = 0; result.status === 429 && !sseStarted && attempt < STREAM_BACKOFF_MS.length; attempt++) {
+    request.log.warn({ attempt: attempt + 1, waitMs: STREAM_BACKOFF_MS[attempt] }, "Gemini relay rate-limited (429), backing off");
+    await new Promise((r) => setTimeout(r, STREAM_BACKOFF_MS[attempt]));
     result = await callGeminiBackend(token, projectId, body, (delta) => {
       startSse();
       sentDelta = true;
