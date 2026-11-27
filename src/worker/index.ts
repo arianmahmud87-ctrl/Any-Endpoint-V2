@@ -3,11 +3,13 @@ import {
   createWorker,
   getRedisConnection,
   DeviceAuthPollJobData,
+  ProviderDeviceAuthJobData,
   TokenRefreshJobData,
   CleanupJobData,
 } from "./queue.js";
 import {
   processDeviceAuthPoll,
+  processProviderDeviceAuth,
   processTokenRefresh,
   processCleanup,
 } from "./processors.js";
@@ -29,6 +31,13 @@ const deviceAuthWorker = createWorker<DeviceAuthPollJobData>(
   { concurrency: 10 } // Can handle multiple auth flows concurrently
 );
 
+const providerDeviceAuthWorker = createWorker<ProviderDeviceAuthJobData>(
+  "provider-device-auth",
+  config.redisUrl,
+  (job) => processProviderDeviceAuth(job, { tokenEncryptionKey: config.tokenEncryptionKey }),
+  { concurrency: 10 }
+);
+
 const tokenRefreshWorker = createWorker<TokenRefreshJobData>(
   "token-refresh",
   config.redisUrl,
@@ -45,7 +54,7 @@ const cleanupWorker = createWorker<CleanupJobData>(
 
 console.log("Worker started", {
   redisConfigured: Boolean(config.redisUrl),
-  workers: ["device-auth-poll", "token-refresh", "cleanup"],
+  workers: ["device-auth-poll", "provider-device-auth", "token-refresh", "cleanup"],
 });
 
 // Schedule periodic tasks
@@ -94,6 +103,7 @@ async function shutdown(signal: string) {
 
   await Promise.all([
     deviceAuthWorker.close(),
+    providerDeviceAuthWorker.close(),
     tokenRefreshWorker.close(),
     cleanupWorker.close(),
     redisConnection.quit(),

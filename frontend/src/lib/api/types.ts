@@ -130,6 +130,39 @@ export interface CodexCredential {
   created_at: string;
 }
 
+/** Safe Kimi/Gemini credential metadata. Key/token values are never included. */
+export interface ProviderCredential {
+  id: string;
+  provider: "kimi" | "gemini";
+  label: string;
+  status: "active" | "disabled" | "revoked";
+  auth_type: "apikey" | "oauth";
+  account_email: string | null;
+  expires_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+/** Live Antigravity quota for one Gemini OAuth account. */
+export interface GeminiModelQuota {
+  id: string;
+  display_name: string | null;
+  remaining: number | null;
+  reset_time: string | null;
+}
+
+export interface GeminiQuotaAccount {
+  credential: { id: string; label: string; account_email: string | null };
+  plan?: string | null;
+  error?: string;
+  models: GeminiModelQuota[];
+}
+
+export interface GeminiQuotaResponse {
+  accounts: GeminiQuotaAccount[];
+  fetched_at: string;
+}
+
 export interface UserSettings {
   intelligent_switcher: boolean;
   preferred_model: string | null;

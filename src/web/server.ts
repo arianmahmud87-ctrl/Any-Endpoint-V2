@@ -8,6 +8,8 @@ import { usageRoutes } from "./routes/usage.js";
 import { modelRoutes } from "./routes/models.js";
 import { authRoutes } from "./routes/auth.js";
 import { adminRoutes } from "./routes/admin.js";
+import { providerRoutes } from "./routes/providers.js";
+import { providerOAuthRoutes } from "./routes/provider-oauth.js";
 
 const config = loadConfig();
 const app = Fastify({
@@ -24,6 +26,8 @@ await app.register(usageRoutes);
 await app.register(modelRoutes);
 await app.register(authRoutes);
 await app.register(adminRoutes);
+await app.register(providerRoutes);
+await app.register(providerOAuthRoutes);
 
 // Health check
 app.get("/health", async () => ({ status: "ok", service: "myproxy-web" }));

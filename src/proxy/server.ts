@@ -55,6 +55,11 @@ app.all("/v1/*", async (request, reply) => {
     accessTokens: authResult.accessTokens,
     intelligentSwitcher: authResult.intelligentSwitcher && !(await isLocked("intelligent_switcher")),
     upstreamBaseUrl: config.upstreamBaseUrl,
+    providerKeys: authResult.providerKeys,
+    tokenEncryptionKey: config.tokenEncryptionKey,
+    kimiBaseUrl: config.kimiBaseUrl,
+    kimiOauthBaseUrl: config.kimiOauthBaseUrl,
+    geminiBaseUrl: config.geminiBaseUrl,
   });
 
   // Record request metadata only. Prompts and responses are never stored.

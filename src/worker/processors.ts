@@ -5,8 +5,10 @@ import {
   pollForAuthorization,
   exchangeCodeForTokens,
 } from "../codex/device-code.js";
+import { pollKimiDeviceToken } from "../providers/kimi-oauth.js";
 import type {
   DeviceAuthPollJobData,
+  ProviderDeviceAuthJobData,
   TokenRefreshJobData,
   CleanupJobData,
 } from "./queue.js";
@@ -221,5 +223,63 @@ export async function processCleanup(job: Job<CleanupJobData>): Promise<void> {
 
     default:
       console.log(`Unknown cleanup type: ${type}`);
+  }
+}
+
+/**
+ * Process a provider OAuth device flow (Kimi).
+ * Polls auth.kimi.com until the user approves, then stores the OAuth credential.
+ */
+export async function processProviderDeviceAuth(
+  job: Job<ProviderDeviceAuthJobData>,
+  config: { tokenEncryptionKey: string }
+): Promise<void> {
+  const { jobId, userId, deviceCode, interval, label } = job.data;
+
+  const connectionJob = await prisma.connectionJob.findUnique({ where: { id: jobId } });
+  if (!connectionJob || connectionJob.status !== "pending") {
+    console.log(`Provider job ${jobId} is no longer pending, skipping`);
+    return;
+  }
+
+  const deadline = connectionJob.expiresAt.getTime();
+  try {
+    while (Date.now() < deadline) {
+      const tokens = await pollKimiDeviceToken(deviceCode);
+      if (!tokens) {
+        await new Promise((resolve) => setTimeout(resolve, Math.max(interval, 1) * 1000));
+        continue;
+      }
+
+      job.log("Kimi authorization received, storing OAuth credential");
+
+      // Avoid duplicate active labels (app-level rule; the old row stays revoked).
+      const duplicate = await prisma.providerCredential.findFirst({ where: { userId, provider: "kimi", label: { equals: label, mode: "insensitive" }, revokedAt: null } });
+      const finalLabel = duplicate ? `${label} (${new Date().toISOString().slice(0, 10)})` : label;
+
+      await prisma.$transaction([
+        prisma.providerCredential.create({
+          data: {
+            userId,
+            provider: "kimi",
+            label: finalLabel,
+            authType: "oauth",
+            status: "active",
+            apiKey: encryptToken(tokens.accessToken, config.tokenEncryptionKey),
+            refreshToken: encryptToken(tokens.refreshToken, config.tokenEncryptionKey),
+            expiresAt: tokens.expiresAt,
+          },
+        }),
+        prisma.connectionJob.update({ where: { id: jobId }, data: { status: "completed" } }),
+      ]);
+
+      job.log(`Kimi OAuth completed for user ${userId}`);
+      return;
+    }
+    throw new Error("Kimi device code expired before authorization");
+  } catch (error: any) {
+    console.error(`Kimi device auth failed for user ${userId}:`, error.message);
+    await prisma.connectionJob.update({ where: { id: jobId }, data: { status: "failed" } }).catch(() => { /* row may be gone */ });
+    throw error;
   }
 }

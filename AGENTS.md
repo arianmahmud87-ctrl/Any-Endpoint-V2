@@ -20,6 +20,7 @@ Users authenticate their ChatGPT account via OAuth device-code flow; tokens are 
 | `src/proxy/` | Proxy gateway (Fastify, port 8080) — API-key auth, upstream forwarding, SSE streaming |
 | `src/worker/` | BullMQ background worker — token refresh scheduler/processors |
 | `src/codex/` | ChatGPT OAuth + device-code flow implementation |
+| `src/providers/` | Kimi/Gemini provider registry (routing by model prefix) |
 | `src/db/` | Prisma client |
 | `src/utils/` | API-key generation/hashing, encryption helpers |
 | `src/config.ts` | Central config, reads env vars |
@@ -70,15 +71,16 @@ Then edit `.env` and fill in:
 | `AUTH_SECRET` | From generate-keys output |
 | `TOKEN_ENCRYPTION_KEY` | 64-char hex from generate-keys output — **back this up; losing it makes stored tokens unrecoverable** |
 | `API_KEY_HASH_SECRET` | From generate-keys output |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth app (authorized redirect URI: `https://<domain>/api/auth/callback/google` — check `src/web/auth-session.ts` for the exact callback path) |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth app (authorized redirect URI: `https://<domain>/api/auth/callback/google` — check `src/web/auth-session.ts` for the exact callback path). **Optional since the local-login patch**: leave both empty to disable Google login |
+| `LOCAL_AUTH_EMAIL` / `LOCAL_AUTH_PASSWORD` | Local password login (optional, min 12 chars). `POST /api/auth/local` with `{email, password}` creates a session cookie; the login page shows a password form. The local user gets `role: "admin"` when its email matches `ADMIN_EMAIL` |
 | `UPSTREAM_BASE_URL` | Upstream API base URL the proxy forwards to |
-| `DOMAIN` | e.g. `https://your-domain.example` |
+| `DOMAIN` | e.g. `https://your-domain.example`; `http://<ip>` is allowed for IP-only deployments (cookies then drop the `Secure` flag and `cookieDomain` is omitted for bare IPs) |
 
 **Do not commit `.env`.** It is gitignored (`.env*` except `.env.example`).
 
 ### 2. Configure the domain (production)
 
-- Edit `frontend/deploy/nginx.conf`: replace every occurrence of `anyendpoint.online` with your domain (server_name, ssl_certificate paths).
+- `frontend/deploy/nginx.conf` currently ships an **HTTP-only** `default_server` (bare-IP deployments, no TLS). For a domain with TLS, restore the TLS server block from git history: `server_name`/ssl_certificate for your domain, the port-80 ACME-challenge location + HTTPS redirect, and re-add the `443:443` port + `/etc/letsencrypt` + `certbot/webroot` mounts to the `frontend` service in `docker-compose.yml`.
 - Update `DOMAIN` in `.env` to match.
 
 ### 3. Issue TLS certificates (production)
@@ -191,6 +193,13 @@ cd frontend && npm install && npm run dev   # terminal 4 — Vite dev server
 ## Conventions and gotchas for agents
 
 - **Admin & feature flags**: `ADMIN_EMAIL` (optional env var) grants the matching Google account `role: "admin"` on sign-in. Admin routes live in `src/web/routes/admin.ts` (`GET /api/admin/users`, `GET/PUT /api/admin/flags/:key`, `DELETE /api/admin/sessions/:id`, plus public `GET /api/flags` for any authenticated user). Flags come from the `FeatureFlag` table via `src/web/feature-flags.ts` (30s in-memory cache); allowed keys: `playground`, `api_keys`, `profiles`, `proxy_access`. Locked features return 403 `{ error: "feature_locked" }`; there is no backend playground-execution endpoint, so `playground` is enforced only as a lock notice via `/api/flags`.
+- **Kimi & Gemini providers**: `src/providers/registry.ts` defines non-Codex providers (`kimi` = Moonshot OpenAI-compatible API, `gemini` = Google AI OpenAI-compatible endpoint). Users add API keys via `src/web/routes/providers.ts` (`POST/GET /api/providers/credentials`, `POST .../:id/:action`, `DELETE .../:id`); keys are stored AES-256-GCM-encrypted in the `ProviderCredential` table. The proxy routes `/v1/chat/completions` by model prefix (`kimi-*`/`moonshot-*`/`kimi-for-coding`/bare Kimi Code ids `k3`, `k3.1-pro`, `k2.*` → Kimi, `gemini-*`/`google/gemini-*` → Gemini, optional `kimi/`-style prefixes stripped before forwarding); everything else keeps going to the Codex ChatGPT backend. Provider forwarding lives in `forwardToProvider` (`src/proxy/upstream.ts`) — plain HTTP + SSE passthrough, retries the next stored key of the same provider on retryable errors. Base URLs: `KIMI_BASE_URL` / `GEMINI_BASE_URL` env overrides. Web `/api/models` merges live provider `/models` lists (static fallback per provider) so the dashboard/playground shows them. API keys don't expire — the worker doesn't refresh them.
+- **Kimi & Gemini OAuth**: `ProviderCredential.authType` distinguishes `"apikey"` from `"oauth"` (access/refresh tokens + `expiresAt` in the same encrypted columns).
+  - *Kimi* (`src/providers/kimi-oauth.ts`): real device-code flow against `https://auth.kimi.com` (public kimi-cli client id) — `POST /api/providers/oauth/kimi/connect` returns a verification URL + user code, the BullMQ worker (`provider-device-auth` queue, `processProviderDeviceAuth`) polls until approval and stores the credential; the UI polls `GET /api/providers/oauth/jobs/:jobId`. Calls go to the Kimi Code endpoint `https://api.kimi.com/coding/v1` (`KIMI_OAUTH_BASE_URL` override). `ConnectionJob.provider` namespaces these rows from Codex device flows.
+  - *Gemini* (`src/providers/gemini-oauth.ts`): authorization-code + PKCE using the public Antigravity CLI installed-app client (Google renamed the Gemini CLI to Antigravity and retired the old "Code Assist for individuals" free tier). The client's redirect is a live page (`https://antigravity.google/oauth-callback`) that displays the code — paste-back flow: `POST /api/providers/oauth/gemini/start` then `POST .../gemini/complete` (accepts the full URL, the query string, or the bare code).
+  - **Gemini transport** (`src/proxy/gemini-oauth-backend.ts`): calls the Code Assist relay `https://daily-cloudcode-pa.googleapis.com` (fallback `cloudcode-pa.googleapis.com`) at `/v1internal:generateContent` / `:streamGenerateContent?alt=sse`. Three hard requirements: the official CLI fingerprint header (`User-Agent: antigravity/cli/<ver> (aidev_client; …; cl=<build>; auth_method=consumer)`, env `GEMINI_WIRE_VERSION`/`GEMINI_WIRE_BUILD`), the envelope `{project, model, request, requestType:"agent", userAgent:"antigravity", requestId}`, and runtime model ids — bare public ids are remapped by effort (`gemini-3.8-flash` → `-low`/`-medium`/`-high` via `reasoning_effort`, see `RUNTIME_ROUTING`). The credential's `projectId` is bound in the envelope (per-user GCP project; set via SQL or onboarding: `v1internal:onboardUser` with `standard-tier`; `loadCodeAssist` reports allowed tiers).
+  - **Model catalog**: `/api/models` calls `v1internal:fetchAvailableModels` with the same fingerprint to get the live list + display names + quota; `registry.ts` `oauthFallbackModels` is the static fallback. Antigravity also serves Claude (`claude-sonnet-4-6`, `claude-opus-4-6-thinking`) and `gpt-oss-120b` through the same credential — `routeProvider` sends `claude*`/`gpt-oss*` models here too.
+  - OAuth access tokens are refreshed lazily in the proxy (`src/providers/refresh.ts`, single-flight, 60s window) right before a request; a failed refresh disables the credential so the UI shows it needs reconnecting.
 - **Usage tokens**: `UsageLog` has `promptTokens`/`completionTokens`, filled from upstream usage in `src/proxy/server.ts` (streaming passthrough stays 0). Token aggregates are at `GET /api/usage/tokens`.
 
 - **Never commit secrets**: `.env`, `frontend/.env.production`, any `**/auth.json`. The root `.gitignore` ignores all dotfiles (`.*`) except whitelisted ones (`.gitignore`, `.dockerignore`, `frontend/.gitignore`, `frontend/.dockerignore`, `.env.example`) — this keeps IDE git features working when the repo lives in `$HOME`; keep that rule intact and still never `git add .`.

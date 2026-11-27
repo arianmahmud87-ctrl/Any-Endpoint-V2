@@ -44,12 +44,12 @@ export function verifyOAuthState(state: string | undefined, secret: string): boo
   return signature.length === expected.length && timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
 }
 
-export function cookieHeader(name: string, value: string, maxAge: number, domain?: string): string {
-  return `${name}=${value}; Max-Age=${maxAge}; Path=/; HttpOnly; SameSite=Lax; Secure${domain ? `; Domain=${domain}` : ""}`;
+export function cookieHeader(name: string, value: string, maxAge: number, domain?: string, secure = true): string {
+  return `${name}=${value}; Max-Age=${maxAge}; Path=/; HttpOnly; SameSite=Lax;${secure ? " Secure" : ""}${domain ? `; Domain=${domain}` : ""}`;
 }
 
-export function clearCookieHeader(name: string): string {
-  return `${name}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax; Secure`;
+export function clearCookieHeader(name: string, secure = true): string {
+  return `${name}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax;${secure ? " Secure" : ""}`;
 }
 
 export { COOKIE, STATE_COOKIE, MAX_AGE };

@@ -29,12 +29,14 @@ function csrfOk(request: { headers: Record<string, unknown> }, csrfToken: string
 
 export async function authRoutes(app: FastifyInstance) {
   app.get("/api/auth/google/start", async (_request, reply) => {
+    if (!config.googleClientId || !config.googleClientSecret) return sendError(reply, 501, "Google login is not configured", "not_configured");
     const state = makeOAuthState(config.authSecret);
     const params = new URLSearchParams({ client_id: config.googleClientId, redirect_uri: `${config.domain}/api/auth/google/callback`, response_type: "code", scope: "openid email profile", access_type: "offline", prompt: "select_account", state });
-    return reply.header("Set-Cookie", cookieHeader(STATE_COOKIE, state, 600)).redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params}`);
+    return reply.header("Set-Cookie", cookieHeader(STATE_COOKIE, state, 600, undefined, config.cookieSecure)).redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params}`);
   });
 
   app.get<{ Querystring: { code?: string; state?: string; error?: string } }>("/api/auth/google/callback", async (request, reply) => {
+    if (!config.googleClientId || !config.googleClientSecret) return sendError(reply, 501, "Google login is not configured", "not_configured");
     const stateCookie = cookieValue(request.headers.cookie, STATE_COOKIE);
     if (!verifyOAuthState(request.query.state, config.authSecret) || stateCookie !== request.query.state) return reply.redirect("/login?error=oauth_state");
     if (!request.query.code) return reply.redirect("/login?error=oauth_denied");
@@ -59,11 +61,39 @@ export async function authRoutes(app: FastifyInstance) {
           ip: clientIp(request.headers),
         },
       });
-      return reply.header("Set-Cookie", [cookieHeader(COOKIE, makeSession(session.id, user.id, config.authSecret), SESSION_TTL, config.cookieDomain), clearCookieHeader(STATE_COOKIE)]).redirect("/app/playground");
+      return reply.header("Set-Cookie", [cookieHeader(COOKIE, makeSession(session.id, user.id, config.authSecret), SESSION_TTL, config.cookieDomain, config.cookieSecure), clearCookieHeader(STATE_COOKIE, config.cookieSecure)]).redirect("/app/playground");
     } catch (error) {
       request.log.error({ error: error instanceof Error ? error.message : "oauth error" }, "Google OAuth callback failed");
       return reply.redirect("/login?error=oauth_failed");
     }
+  });
+
+  // Local password login — alternative to Google OAuth for self-hosted/IP-only deployments.
+  app.post<{ Body: { email?: string; password?: string } }>("/api/auth/local", async (request, reply) => {
+    if (!config.localAuthEmail || !config.localAuthPassword) return sendError(reply, 501, "Local login is not configured", "not_configured");
+    const email = request.body?.email?.trim().toLowerCase();
+    const password = request.body?.password ?? "";
+    const expected = config.localAuthPassword;
+    const emailOk = email === config.localAuthEmail;
+    const passwordOk = password.length === expected.length && timingSafeEqual(Buffer.from(password), Buffer.from(expected));
+    if (!emailOk || !passwordOk) return sendError(reply, 401, "Invalid email or password", "unauthenticated");
+
+    const isAdmin = config.adminEmail !== undefined && config.localAuthEmail === config.adminEmail;
+    const user = await prisma.user.upsert({
+      where: { email: config.localAuthEmail },
+      create: { googleId: `local:${config.localAuthEmail}`, email: config.localAuthEmail, name: "Local Admin", ...(isAdmin ? { role: "admin" } : {}) },
+      update: { ...(isAdmin ? { role: "admin" } : {}) },
+    });
+    const session = await prisma.session.create({
+      data: {
+        id: newSessionId(),
+        userId: user.id,
+        csrfToken: randomBytes(24).toString("base64url"),
+        device: deviceLabel(request.headers["user-agent"]),
+        ip: clientIp(request.headers),
+      },
+    });
+    return reply.header("Set-Cookie", cookieHeader(COOKIE, makeSession(session.id, user.id, config.authSecret), SESSION_TTL, config.cookieDomain, config.cookieSecure)).send({ ok: true });
   });
 
   app.get("/api/me", async (request, reply) => {
@@ -96,12 +126,12 @@ export async function authRoutes(app: FastifyInstance) {
     if (!current) return sendError(reply, 401, "Not authenticated", "unauthenticated");
     if (!csrfOk(request, current.csrfToken)) return sendError(reply, 403, "Missing or invalid CSRF token", "forbidden");
     await prisma.session.deleteMany({ where: { userId: current.userId } });
-    return reply.header("Set-Cookie", clearCookieHeader(COOKIE)).send({ ok: true });
+    return reply.header("Set-Cookie", clearCookieHeader(COOKIE, config.cookieSecure)).send({ ok: true });
   });
 
   app.post("/api/auth/logout", async (request, reply) => {
     const current = await currentSession(request.headers.cookie);
     if (current) await prisma.session.deleteMany({ where: { id: current.id } });
-    return reply.header("Set-Cookie", clearCookieHeader(COOKIE)).send({ ok: true });
+    return reply.header("Set-Cookie", clearCookieHeader(COOKIE, config.cookieSecure)).send({ ok: true });
   });
 }

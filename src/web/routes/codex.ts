@@ -42,6 +42,7 @@ export async function codexRoutes(app: FastifyInstance) {
       const pendingJob = await prisma.connectionJob.findFirst({
         where: {
           userId: user.id,
+          provider: "codex",
           status: "pending",
           expiresAt: { gt: new Date() },
         },
@@ -146,6 +147,7 @@ export async function codexRoutes(app: FastifyInstance) {
       const pendingJob = await prisma.connectionJob.findFirst({
         where: {
           userId: user.id,
+          provider: "codex",
           status: "pending",
           expiresAt: { gt: new Date() },
         },
@@ -171,6 +173,7 @@ export async function codexRoutes(app: FastifyInstance) {
       const failedJob = await prisma.connectionJob.findFirst({
         where: {
           userId: user.id,
+          provider: "codex",
           status: "failed",
         },
         orderBy: { updatedAt: "desc" },
@@ -213,6 +216,7 @@ export async function codexRoutes(app: FastifyInstance) {
       await prisma.connectionJob.updateMany({
         where: {
           userId: user.id,
+          provider: "codex",
           status: "pending",
         },
         data: { status: "cancelled" },

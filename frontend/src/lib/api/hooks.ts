@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { api, errorMessage } from "./client";
-import type { AccountKey, AdminUser, CodexCredential, FeatureFlag, FeatureFlags, Me, ModelsResponse, Profile, Session, Summary, TokenTotals, UsageRow, UserSettings } from "./types";
+import type { AccountKey, AdminUser, CodexCredential, FeatureFlag, FeatureFlags, GeminiQuotaResponse, Me, ModelsResponse, Profile, ProviderCredential, Session, Summary, TokenTotals, UsageRow, UserSettings } from "./types";
 
 export const useMe = () => useQuery({ queryKey: ["me"], queryFn: () => api<Me>("/api/me"), retry: false, staleTime: 60000 });
 export const useSummary = () => useQuery({ queryKey: ["summary"], queryFn: () => api<Summary>("/api/operations/summary") });
@@ -11,6 +11,8 @@ export const useAccountKey = () => useQuery({ queryKey: ["account-key"], queryFn
 export const useUsage = (limit = 100) => useQuery({ queryKey: ["usage", limit], queryFn: () => api<UsageRow[]>(`/api/usage?limit=${limit}`) });
 export const useSessions = () => useQuery({ queryKey: ["sessions"], queryFn: () => api<Session[]>("/api/auth/sessions") });
 export const useCodexCredentials = () => useQuery({ queryKey: ["codex"], queryFn: () => api<CodexCredential[]>("/api/codex/credentials") });
+export const useProviderCredentials = () => useQuery({ queryKey: ["providers"], queryFn: () => api<ProviderCredential[]>("/api/providers/credentials") });
+export const useGeminiQuota = () => useQuery({ queryKey: ["gemini-quota"], queryFn: () => api<GeminiQuotaResponse>("/api/providers/gemini/quota"), staleTime: 30_000 });
 export const useSettings = () => useQuery({ queryKey: ["settings"], queryFn: () => api<UserSettings>("/api/user/settings") });
 export const useModels = () => useQuery({ queryKey: ["models"], queryFn: () => api<ModelsResponse>("/api/models"), staleTime: 60000 });
 export const useTokenTotals = () => useQuery({ queryKey: ["tokens"], queryFn: () => api<TokenTotals>("/api/usage/tokens") });

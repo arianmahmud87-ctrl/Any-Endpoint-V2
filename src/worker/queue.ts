@@ -5,7 +5,7 @@ import { Redis } from "ioredis";
  * BullMQ queue configuration for background jobs.
  */
 
-export type JobType = "device-auth-poll" | "token-refresh" | "cleanup";
+export type JobType = "device-auth-poll" | "provider-device-auth" | "token-refresh" | "cleanup";
 
 export interface DeviceAuthPollJobData {
   jobId: string;
@@ -13,6 +13,16 @@ export interface DeviceAuthPollJobData {
   deviceAuthId: string;
   userCode: string;
   interval: number;
+}
+
+/** Polls a provider OAuth device flow (Kimi) until the user approves. */
+export interface ProviderDeviceAuthJobData {
+  jobId: string;
+  userId: string;
+  provider: "kimi";
+  deviceCode: string;
+  interval: number;
+  label: string;
 }
 
 export interface TokenRefreshJobData {
@@ -24,7 +34,7 @@ export interface CleanupJobData {
   olderThanDays: number;
 }
 
-export type JobData = DeviceAuthPollJobData | TokenRefreshJobData | CleanupJobData;
+export type JobData = DeviceAuthPollJobData | ProviderDeviceAuthJobData | TokenRefreshJobData | CleanupJobData;
 
 let connection: Redis | null = null;
 let queues: Map<string, Queue> = new Map();

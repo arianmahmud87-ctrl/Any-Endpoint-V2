@@ -24,3 +24,4 @@ coverage/
 *.log
 certbot/webroot/.well-known/
 certbot/webroot/.well-known-test
+frontend/tsconfig*.tsbuildinfo

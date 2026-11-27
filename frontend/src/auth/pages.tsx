@@ -23,8 +23,31 @@ const Google = () => (
 );
 
 export function LoginPage() {
-  const { status, login } = useSession();
+  const { status, login, refetch } = useSession();
   const err = new URLSearchParams(useLocation().search).get("error");
+  // Local password sign-in (self-hosted deployments without Google OAuth).
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [localError, setLocalError] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const localLogin = async () => {
+    setBusy(true);
+    setLocalError(false);
+    try {
+      const res = await fetch("/api/auth/local", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ email, password }),
+      });
+      if (!res.ok) throw new Error(String(res.status));
+      await refetch();
+    } catch {
+      setLocalError(true);
+    } finally {
+      setBusy(false);
+    }
+  };
   // Full-screen brand intro on every logged-out visit: the oversized logo draws
   // itself, then glides and shrinks into its real slot in the sign-in card.
   const reducedMotion = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -144,6 +167,41 @@ export function LoginPage() {
             <span className="flex h-6 w-6 items-center justify-center rounded-full bg-white transition-transform duration-300 group-hover:rotate-[360deg]"><Google /></span>
             Continue with Google
           </button>
+          <form
+            onSubmit={(e) => { e.preventDefault(); localLogin(); }}
+            className="reveal mt-6 w-full space-y-2.5"
+            style={d(700)}
+          >
+            <div className="flex items-center gap-3 text-[11px] uppercase tracking-[.14em] text-muted-foreground">
+              <span className="h-px flex-1 bg-border" />or<span className="h-px flex-1 bg-border" />
+            </div>
+            <input
+              type="email"
+              required
+              autoComplete="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="Email"
+              className="h-11 w-full rounded-xl border bg-background px-4 text-[14px] outline-none transition focus:border-foreground/30"
+            />
+            <input
+              type="password"
+              required
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Password"
+              className="h-11 w-full rounded-xl border bg-background px-4 text-[14px] outline-none transition focus:border-foreground/30"
+            />
+            {localError && <p role="alert" className="text-left text-[13px] text-destructive">Invalid email or password.</p>}
+            <button
+              type="submit"
+              disabled={busy}
+              className="flex h-11 w-full items-center justify-center rounded-xl border text-[14px] font-medium transition hover:bg-foreground/[.04] disabled:opacity-60"
+            >
+              {busy ? "Signing in…" : "Sign in with password"}
+            </button>
+          </form>
         </div>
       </main>
     </div>

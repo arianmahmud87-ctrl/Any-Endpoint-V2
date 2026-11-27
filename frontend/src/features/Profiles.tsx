@@ -3,6 +3,7 @@ import { Navigate, useSearchParams } from "react-router-dom";
 import { LockedNotice, Page } from "@/components/kit";
 import { useFlags } from "@/lib/api/hooks";
 import { AddCodexProfile, CodexProfiles, SwitcherControl } from "./Codex";
+import { ProviderProfiles } from "./Providers";
 
 export default function Profiles() {
   const [sp, setSp] = useSearchParams();
@@ -22,6 +23,7 @@ export default function Profiles() {
       {firstSetup && <div className="mb-6 rounded-xl border bg-[hsl(var(--canvas))] p-4 text-[13px]"><span className="font-medium">Welcome.</span> Add a profile to start routing.</div>}
       <div className="mb-6"><SwitcherControl /></div>
       <CodexProfiles onAdd={() => setAdding(true)} />
+      <ProviderProfiles />
       <AddCodexProfile open={adding} onOpenChange={setAdding} />
       </>)}
     </Page>

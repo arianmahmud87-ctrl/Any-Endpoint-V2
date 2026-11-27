@@ -2,8 +2,10 @@ import { FastifyRequest } from "fastify";
 import { prisma } from "../db/client.js";
 import { validateAndHashApiKey } from "../utils/api-key.js";
 import { decryptToken } from "../utils/encryption.js";
+import type { ProviderId } from "../providers/registry.js";
 
-export interface ProxyAuthResult { valid: true; userId: string; userEmail: string; accessToken: string; accessTokens: string[]; expiresAt: Date | null; intelligentSwitcher: boolean; keyPrefix: string; profileLabel: string | null; }
+export interface ProviderKey { id: string; provider: ProviderId; label: string; key: string; authType: string; expiresAt: Date | null; lastUsedAt: Date | null; projectId: string | null; }
+export interface ProxyAuthResult { valid: true; userId: string; userEmail: string; accessToken: string; accessTokens: string[]; expiresAt: Date | null; intelligentSwitcher: boolean; keyPrefix: string; profileLabel: string | null; providerKeys: ProviderKey[]; }
 export interface ProxyAuthError { valid: false; error: string; statusCode: number; }
 
 export async function authenticateProxyRequest(request: FastifyRequest, apiKeyHashSecret: string, tokenEncryptionKey: string): Promise<ProxyAuthResult | ProxyAuthError> {
@@ -32,9 +34,29 @@ export async function authenticateProxyRequest(request: FastifyRequest, apiKeyHa
   let profileLabel: string | null = selectedCredential?.label ?? null;
   if (!accessTokens.length) {
     const legacy = await prisma.codexToken.findUnique({ where: { userId: apiKeyRecord.userId } });
-    if (!legacy || legacy.expiresAt <= now) return { valid: false, error: "No active Codex connection found", statusCode: 403 };
-    try { accessTokens.push(decryptToken(legacy.accessToken, tokenEncryptionKey)); } catch { return { valid: false, error: "Failed to decrypt Codex access token", statusCode: 500 }; }
-    profileLabel = "Device-code connection";
+    if (legacy && legacy.expiresAt > now) {
+      try {
+        accessTokens.push(decryptToken(legacy.accessToken, tokenEncryptionKey));
+        profileLabel = "Device-code connection";
+      } catch (error) {
+        request.log.error({ error: error instanceof Error ? error.message : "unknown" }, "Failed to decrypt legacy Codex token");
+      }
+    }
+  }
+
+  // Non-Codex provider credentials (Kimi, Gemini) — decrypted API keys for model-based routing.
+  const providerKeys: ProviderKey[] = [];
+  const providerCredentials = await prisma.providerCredential.findMany({ where: { userId: apiKeyRecord.userId, revokedAt: null, status: "active" }, orderBy: [{ lastUsedAt: "asc" }, { createdAt: "asc" }] });
+  for (const credential of providerCredentials) {
+    try {
+      providerKeys.push({ id: credential.id, provider: credential.provider as ProviderId, label: credential.label, key: decryptToken(credential.apiKey, tokenEncryptionKey), authType: credential.authType, expiresAt: credential.expiresAt, lastUsedAt: credential.lastUsedAt, projectId: credential.projectId });
+    } catch (error) {
+      request.log.error({ error: error instanceof Error ? error.message : "unknown" }, "Failed to decrypt provider credential");
+    }
+  }
+
+  if (!accessTokens.length && !providerKeys.length) {
+    return { valid: false, error: "No active connection found. Link a ChatGPT account or add a Kimi/Gemini API key under Profiles.", statusCode: 403 };
   }
 
   // Throttled last-used writes: at most one UPDATE per minute per record, so a
@@ -46,5 +68,5 @@ export async function authenticateProxyRequest(request: FastifyRequest, apiKeyHa
   if (stale(apiKeyRecord.lastUsedAt)) writes.push(prisma.apiKey.update({ where: { id: apiKeyRecord.id }, data: { lastUsedAt: usedAt } }));
   if (selectedCredential && stale(selectedCredential.lastUsedAt)) writes.push(prisma.codexCredential.update({ where: { id: selectedCredential.id }, data: { lastUsedAt: usedAt } }));
   if (writes.length) await Promise.all(writes);
-  return { valid: true, userId: apiKeyRecord.user.id, userEmail: apiKeyRecord.user.email, accessToken: accessTokens[0], accessTokens, expiresAt: credentials[0]?.expiresAt ?? null, intelligentSwitcher: apiKeyRecord.user.intelligentSwitcher, keyPrefix, profileLabel };
+  return { valid: true, userId: apiKeyRecord.user.id, userEmail: apiKeyRecord.user.email, accessToken: accessTokens[0] ?? "", accessTokens, expiresAt: credentials[0]?.expiresAt ?? null, intelligentSwitcher: apiKeyRecord.user.intelligentSwitcher, keyPrefix, profileLabel, providerKeys };
 }
