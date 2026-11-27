@@ -125,6 +125,26 @@ function contentPartsOf(content: unknown): Record<string, unknown>[] {
   return parts;
 }
 
+/** Keys of a plain JSON Schema that the relay's protobuf gateway accepts. */
+const JSON_SCHEMA_KEYS = new Set([
+  "type", "description", "properties", "items", "enum", "additionalProperties",
+  "format", "pattern", "minLength", "maxLength", "minimum", "maximum", "anyOf", "oneOf",
+  "allOf", "not", "$ref", "default", "title", "nullable", "exclusiveMinimum",
+  "exclusiveMaximum", "multipleOf", "minItems", "maxItems", "uniqueItems", "const",
+]);
+
+/** Strip vendor extensions (e.g. VS Code MCP's x-mcp-header) from tool schemas. */
+function sanitizeSchema(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(sanitizeSchema);
+  if (!schema || typeof schema !== "object") return schema;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(schema as Record<string, unknown>)) {
+    if (!JSON_SCHEMA_KEYS.has(key)) continue;
+    out[key] = sanitizeSchema(value);
+  }
+  return out;
+}
+
 /** Translate an OpenAI chat/completions body into a Code Assist request body. */
 export function chatToCodeAssist(chatBody: Record<string, unknown>, projectId: string): Record<string, unknown> {
   const messages = Array.isArray(chatBody.messages) ? (chatBody.messages as ChatMessage[]) : [];
@@ -172,7 +192,7 @@ export function chatToCodeAssist(chatBody: Record<string, unknown>, projectId: s
   if (Array.isArray(chatBody.tools) && chatBody.tools.length) {
     request.tools = [{ functionDeclarations: (chatBody.tools as Record<string, unknown>[]).map((tool) => {
       const fn = (tool.function ?? {}) as Record<string, unknown>;
-      return { name: fn.name, description: fn.description, parameters: fn.parameters ?? { type: "object" } };
+      return { name: fn.name, description: fn.description, parameters: fn.parameters ? sanitizeSchema(fn.parameters) : { type: "object" } };
     }) }];
   }
 

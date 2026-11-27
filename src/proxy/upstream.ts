@@ -83,6 +83,7 @@ export async function forwardToUpstream(request: FastifyRequest, reply: FastifyR
 
   const body = request.body as Record<string, unknown> | undefined;
   if (!body || typeof body.model !== "string" || !Array.isArray(body.messages)) {
+    request.log.warn({ contentType: request.headers["content-type"], bodyPreview: JSON.stringify(body)?.slice(0, 500) ?? String(body) }, "Rejected malformed chat completions request");
     reply.status(400).send({ error: { message: "Request body must include model and messages", type: "invalid_request_error" } });
     return undefined;
   }
