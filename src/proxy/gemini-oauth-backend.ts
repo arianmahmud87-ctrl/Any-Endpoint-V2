@@ -18,20 +18,6 @@
  * userAgent: "antigravity", requestId } — Code Assist rejects the bare
  * genai shape. This module accepts OpenAI chat/completions payloads and
  * translates both ways.
- *
- * Rate-limit mitigation: the relay applies dynamic per-account throttling
- * that is especially aggressive when payloads are large (many tools) or
- * requests arrive in rapid succession (VS Code agent mode fires request →
- * tool calls → tool results → request in tight loops).  To avoid starving
- * the account we:
- *   • Serialise all requests through a per-account queue so at most one
- *     in-flight request hits the relay at a time.
- *   • Enforce a minimum inter-request gap (configurable, default 1.5 s).
- *   • Cap the number of tool declarations forwarded to the relay (default
- *     64) since VS Code can send 135+; excess tools are truncated with a
- *     note to the model.
- *   • Parse the relay's Retry-After header (when present) for smarter
- *     backoff timing.
  */
 
 import { randomUUID } from "crypto";
@@ -42,60 +28,9 @@ const WIRE_VERSION = process.env.GEMINI_WIRE_VERSION || "1.3.3";
 const WIRE_BUILD = process.env.GEMINI_WIRE_BUILD || "996823801";
 export const ANTIGRAVITY_USER_AGENT = `antigravity/cli/${WIRE_VERSION} (aidev_client; os_type=linux; arch=amd64; cl=${WIRE_BUILD}; auth_method=consumer)`;
 
-/**
- * Maximum tool declarations sent to the relay.  VS Code agent mode injects
- * 100-135 built-in tools; the relay penalises large payloads during
- * congested windows.  We keep the first MAX_TOOLS; the rest are listed by
- * name in a system-instruction note so the model still knows they exist.
- */
-const MAX_TOOLS = Number(process.env.GEMINI_MAX_TOOLS ?? 64);
-
-/**
- * Minimum milliseconds between successive requests to the relay (per
- * project).  Keeps burst-mode VS Code sessions (request → tool calls →
- * tool results → request) from firing faster than the relay's per-minute
- * sliding window allows.
- */
-const MIN_GAP_MS = Number(process.env.GEMINI_MIN_GAP_MS ?? 1500);
-
-// ─── Per-project request queue ───────────────────────────────────────
-// Serialises relay requests so at most one is in-flight per account.
-// This prevents VS Code's rapid-fire agent loops from exceeding the
-// relay's per-minute bucket.
-const projectQueues = new Map<string, Promise<void>>();
-let lastRequestTimestamp = 0;
-
-async function enqueue<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
-  const prev = projectQueues.get(projectId) ?? Promise.resolve();
-  let resolve!: () => void;
-  const gate = new Promise<void>((r) => { resolve = r; });
-  projectQueues.set(projectId, gate);
-
-  // Wait for the previous request to finish.
-  await prev.catch(() => { /* swallow — the previous caller handled it */ });
-
-  // Enforce minimum inter-request gap.
-  const elapsed = Date.now() - lastRequestTimestamp;
-  if (elapsed < MIN_GAP_MS) {
-    await new Promise((r) => setTimeout(r, MIN_GAP_MS - elapsed));
-  }
-
-  try {
-    lastRequestTimestamp = Date.now();
-    return await fn();
-  } finally {
-    lastRequestTimestamp = Date.now();
-    resolve();
-    // Clean up the map entry if no one else queued behind us.
-    if (projectQueues.get(projectId) === gate) projectQueues.delete(projectId);
-  }
-}
-
 export interface GeminiCallResult {
   status: number;
   errorBody?: unknown;
-  /** Hint from the relay's Retry-After header (milliseconds). */
-  retryAfterMs?: number;
   completion?: {
     content: string;
     toolCalls: { id: string; name: string; arguments: string }[];
@@ -255,29 +190,10 @@ export function chatToCodeAssist(chatBody: Record<string, unknown>, projectId: s
   if (systemInstruction) request.systemInstruction = { parts: [{ text: systemInstruction }] };
   if (Object.keys(generationConfig).length) request.generationConfig = generationConfig;
   if (Array.isArray(chatBody.tools) && chatBody.tools.length) {
-    const allTools = chatBody.tools as Record<string, unknown>[];
-    const toSend = allTools.slice(0, MAX_TOOLS);
-    const dropped = allTools.slice(MAX_TOOLS);
-
-    request.tools = [{ functionDeclarations: toSend.map((tool) => {
+    request.tools = [{ functionDeclarations: (chatBody.tools as Record<string, unknown>[]).map((tool) => {
       const fn = (tool.function ?? {}) as Record<string, unknown>;
       return { name: fn.name, description: fn.description, parameters: fn.parameters ? sanitizeSchema(fn.parameters) : { type: "object" } };
     }) }];
-
-    // When tools were capped, tell the model about the extras so it can
-    // still request them by name (the proxy will pass the call back to
-    // the client which owns the tool).  Appended to system instruction
-    // to avoid growing the user-turn context.
-    if (dropped.length) {
-      const names = dropped.map((t) => ((t.function as Record<string, unknown> | undefined)?.name as string) ?? "?").join(", ");
-      const note = `\n\n[Note: ${dropped.length} additional tools are available but not listed above due to payload limits: ${names}. You may still call them by name.]`;
-      if (request.systemInstruction) {
-        const si = request.systemInstruction as { parts: { text: string }[] };
-        si.parts[0].text += note;
-      } else {
-        request.systemInstruction = { parts: [{ text: note.trimStart() }] };
-      }
-    }
   }
 
   const effortRaw = (chatBody.reasoning_effort ?? (chatBody.reasoning as { effort?: unknown } | undefined)?.effort) as string | undefined;
@@ -330,62 +246,18 @@ function extractCompletion(data: CaResponse, model: string): NonNullable<GeminiC
   };
 }
 
-async function errorBodyOf(response: Response): Promise<{ body: unknown; retryAfterMs?: number }> {
+async function errorBodyOf(response: Response): Promise<unknown> {
   const data = await response.json().catch(() => null) as CaResponse | null;
   const status = data?.error?.code ?? response.status;
-  const body = toOpenAiError(status >= 400 ? status : 502, data?.error?.message ?? `Gemini Code Assist error: HTTP ${response.status}`, data?.error?.status);
-  // Parse Retry-After (seconds or HTTP-date) for smarter backoff on 429.
-  let retryAfterMs: number | undefined;
-  const ra = response.headers.get("retry-after");
-  if (ra) {
-    const secs = Number(ra);
-    retryAfterMs = Number.isFinite(secs) ? secs * 1000 : undefined;
-    if (!retryAfterMs) {
-      const date = Date.parse(ra);
-      if (Number.isFinite(date)) retryAfterMs = Math.max(0, date - Date.now());
-    }
-  }
-  return { body, retryAfterMs };
-}
-
-/** Cached account model catalog (fetchAvailableModels), 5-minute TTL. */
-let catalogCache: { models: Set<string>; fetchedAt: number } | null = null;
-
-/** Available model ids for the account, or null when the catalog can't be fetched. */
-export async function getCatalogModels(token: string, projectId: string): Promise<Set<string> | null> {
-  if (catalogCache && Date.now() - catalogCache.fetchedAt < 300_000) return catalogCache.models;
-  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "User-Agent": ANTIGRAVITY_USER_AGENT };
-  for (const base of ENDPOINTS) {
-    try {
-      const res = await fetch(`${base}/v1internal:fetchAvailableModels`, { method: "POST", headers, body: JSON.stringify({ project: projectId }), signal: AbortSignal.timeout(10_000) });
-      if (!res.ok) continue;
-      const data = await res.json() as { models?: Record<string, unknown> };
-      const ids = new Set(Object.keys(data.models ?? {}).filter((id) => !id.endsWith("-disabled") && !id.endsWith("-tiered")));
-      catalogCache = { models: ids, fetchedAt: Date.now() };
-      return ids;
-    } catch { /* try the next relay */ }
-  }
-  return null;
+  return toOpenAiError(status >= 400 ? status : 502, data?.error?.message ?? `Gemini Code Assist error: HTTP ${response.status}`, data?.error?.status);
 }
 
 /**
  * Run one chat/completions request against the Code Assist backend, trying
  * the relay list in order on connection-level failures.
  * `onTextDelta` is invoked with each streamed text delta (for SSE pass-through).
- *
- * All calls go through the per-project queue so VS Code's rapid-fire agent
- * loops don't burst more than one request at a time.
  */
 export async function callGeminiBackend(
-  accessToken: string,
-  projectId: string,
-  chatBody: Record<string, unknown>,
-  onTextDelta?: (delta: string) => void
-): Promise<GeminiCallResult> {
-  return enqueue(projectId, () => callGeminiBackendInner(accessToken, projectId, chatBody, onTextDelta));
-}
-
-async function callGeminiBackendInner(
   accessToken: string,
   projectId: string,
   chatBody: Record<string, unknown>,
@@ -421,10 +293,7 @@ async function callOnce(
   if (streaming) {
     try {
       const response = await fetch(url, { method: "POST", headers, body });
-      if (!response.ok || !response.body) {
-        const err = await errorBodyOf(response);
-        return { status: response.status, errorBody: err.body, retryAfterMs: err.retryAfterMs };
-      }
+      if (!response.ok || !response.body) return { status: response.status, errorBody: await errorBodyOf(response) };
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -466,10 +335,7 @@ async function callOnce(
 
   try {
     const response = await fetch(url, { method: "POST", headers, body });
-    if (!response.ok) {
-      const err = await errorBodyOf(response);
-      return { status: response.status, errorBody: err.body, retryAfterMs: err.retryAfterMs };
-    }
+    if (!response.ok) return { status: response.status, errorBody: await errorBodyOf(response) };
     const data = await response.json() as CaResponse;
     return { status: 200, completion: extractCompletion(data, model) };
   } catch (error) {

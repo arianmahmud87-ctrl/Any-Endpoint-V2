@@ -25,7 +25,7 @@ import { randomUUID } from "crypto";
 
 const CODEX_WS_URL = process.env.CODEX_BACKEND_WS_URL || "wss://chatgpt.com/backend-api/codex/responses";
 const CODEX_CLI_VERSION = process.env.CODEX_CLI_VERSION || "0.153.4";
-const IDLE_TIMEOUT_MS = Number(process.env.CODEX_WS_IDLE_TIMEOUT_MS ?? 300_000);
+const IDLE_TIMEOUT_MS = Number(process.env.CODEX_WS_IDLE_TIMEOUT_MS ?? 12_000);
 
 export interface CodexCallResult {
   status: number;
