@@ -408,17 +408,25 @@ async function geminiOAuthForward(
   }
 
   if (body.stream === true) {
+    request.log.info({ model: body.model, stream: true, toolCount: Array.isArray(body.tools) ? body.tools.length : 0 }, "Gemini OAuth streaming request");
     return streamGeminiOAuth(request, reply, body, resolved[0].key, resolved[0].candidate.projectId ?? "");
   }
 
+  request.log.info({ model: body.model, stream: false, toolCount: Array.isArray(body.tools) ? body.tools.length : 0 }, "Gemini OAuth non-streaming request");
+
   // Rate-limited (429) bursts from clients: exponential backoff before giving up.
+  // When the relay sends Retry-After, honor the longer of the two waits.
+  // With the per-project request queue in gemini-oauth-backend, bursts are
+  // already serialised, so these retries handle the residual case where the
+  // account is throttled externally (Antigravity desktop app, etc.).
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  const BACKOFF_MS = [2000, 5000, 10000, 20000];
+  const BACKOFF_MS = [3000, 8000, 15000, 30000, 45000];
   for (let i = 0; i < resolved.length; i++) {
     let result = await callGeminiBackend(resolved[i].key, resolved[i].candidate.projectId ?? "", body);
     for (let attempt = 0; result.status === 429 && attempt < BACKOFF_MS.length; attempt++) {
-      request.log.warn({ attempt: attempt + 1, waitMs: BACKOFF_MS[attempt] }, "Gemini relay rate-limited (429), backing off");
-      await sleep(BACKOFF_MS[attempt]);
+      const waitMs = Math.max(BACKOFF_MS[attempt], result.retryAfterMs ?? 0);
+      request.log.warn({ attempt: attempt + 1, waitMs }, "Gemini relay rate-limited (429), backing off");
+      await sleep(waitMs);
       result = await callGeminiBackend(resolved[i].key, resolved[i].candidate.projectId ?? "", body);
     }
     if (result.status === 200 && result.completion) {
@@ -465,10 +473,11 @@ async function streamGeminiOAuth(request: FastifyRequest, reply: FastifyReply, b
     sentDelta = true;
     writeChunk(reply, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { content: delta }, finish_reason: null }] });
   });
-  const STREAM_BACKOFF_MS = [2000, 5000, 10000, 20000];
+  const STREAM_BACKOFF_MS = [3000, 8000, 15000, 30000, 45000];
   for (let attempt = 0; result.status === 429 && !sseStarted && attempt < STREAM_BACKOFF_MS.length; attempt++) {
-    request.log.warn({ attempt: attempt + 1, waitMs: STREAM_BACKOFF_MS[attempt] }, "Gemini relay rate-limited (429), backing off");
-    await new Promise((r) => setTimeout(r, STREAM_BACKOFF_MS[attempt]));
+    const waitMs = Math.max(STREAM_BACKOFF_MS[attempt], result.retryAfterMs ?? 0);
+    request.log.warn({ attempt: attempt + 1, waitMs }, "Gemini relay rate-limited (429), backing off");
+    await new Promise((r) => setTimeout(r, waitMs));
     result = await callGeminiBackend(token, projectId, body, (delta) => {
       startSse();
       sentDelta = true;
